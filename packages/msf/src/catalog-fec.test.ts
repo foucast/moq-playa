@@ -9,8 +9,9 @@ import { parseMsfCatalog } from './catalog-msf00.js';
 import { isTrackPackagingSupported } from './selection.js';
 
 const SRC = { name: 'src', packaging: 'x-fec-source', isLive: true,
-  packagingMetadata: 'scheme=rs-cauchy-gf256;symbolSize=1100;blockObjects=12;blockSeconds=0.2;'
-    + 'blocksPerGroup=10;objectStride=256;rungs=2;plainTrack=video' };
+  packagingMetadata: 'scheme=rlc-gf256;symbolSize=1100;blockObjects=12;blockSeconds=0.2;'
+    + 'blocksPerGroup=10;objectStride=256;rungs=2;plainTrack=video',
+  'x-fec': { scheme: 'rlc-gf256', codec: 3, symbolSize: 1100, blockObjects: 12, rungs: ['rep1', 'rep2'] } };
 const REP = [1, 2].map((r) => ({ name: `rep${r}`, packaging: 'x-fec-repair', isLive: true,
   packagingMetadata: `source=src;rung=${r};fraction=0.15` }));
 const VIDEO = { name: 'video', packaging: 'loc', isLive: true, role: 'video', renderGroup: 1,
@@ -38,6 +39,12 @@ describe('MSF parse options (fec-with-moq)', () => {
     expect(cat.tracks.map((t) => t.name)).toEqual(['video']);
     expect(cat.tracks[0]!.codec).toBe('av01.0.04M.08');
     expect(skipped).toEqual([SRC, ...REP]);
+  });
+
+  it('hands the source track\'s x-fec over unchanged', () => {
+    const skipped: Array<Record<string, unknown>> = [];
+    parseMsfCatalog(CATALOG, 'ns', options(skipped));
+    expect(skipped.find((t) => t['name'] === 'src')!['x-fec']).toEqual(SRC['x-fec']);
   });
 
   it('options change nothing on a catalog without FEC tracks', () => {

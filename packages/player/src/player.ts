@@ -92,7 +92,7 @@ import type { MediaDiagnosticRuntime, MediaDiagnosticsFactory, MediaStageObserve
 import type { ObjectRoutingContext, ObjectRoutingDiscardReason, ObjectDeliveryAdmission, ObjectDeliveryOptions } from './subscription-manager.js';
 import { liveLocContexts } from './loc-live-context.js';
 import { SubscriptionManager, type TrackPackaging } from './subscription-manager.js';
-import { FecStage, fecInfoFromCatalog } from './fec-stage.js';
+import { FecStage, fecInfoFromCatalog, fecRecover } from './fec-stage.js';
 import { extractLargestLocation } from './player-message.js';
 import { WarmStartHead } from './warm-start-head.js';
 
@@ -14376,7 +14376,8 @@ export class MoqtPlayer {
    * the plain track's place (wireTrackName), divert its Objects to a FEC stage, and subscribe to
    * its repair tracks on this connection; their datagrams reach the stage only
    * (SubscriptionManager.fecRepair). The stage's frames take the plain track's stock LOC path. The
-   * plain track itself is never subscribed while FEC is on.
+   * plain track itself is never subscribed while FEC is on. When the decoder has no recovery for
+   * the catalog's codec, FEC stays off (any previous stage is released) and the plain track plays.
    */
   private attachFec(track: CatalogTrack): void {
     const fec = this.config.fec;
@@ -14386,6 +14387,11 @@ export class MoqtPlayer {
     const info = fecInfoFromCatalog(track.name, this.fecCatalogTracks.values());
     if (!info) return;
     this.fecStage?.release();
+    if (!fecRecover(fec.decoder, info.codec)) {
+      this.fecStage = null;
+      this.log.warn('[FEC] no recovery for codec %d in the FEC decoder: FEC off, "%s" plays', info.codec, track.name);
+      return;
+    }
     const stage = new FecStage(info, {
       decoder: fec.decoder,
       ...(fec.deadlineMs !== undefined ? { deadlineMs: fec.deadlineMs } : {}),
@@ -14400,8 +14406,8 @@ export class MoqtPlayer {
     });
     const nsBytes = encodeNamespace(this.config.namespace, this.enc);
     const rungs = info.rungs.slice(0, Math.max(0, Math.min(info.rungs.length, fec.rungs ?? info.rungs.length)));
-    this.log.info('[FEC] stage on "%s" via source "%s": %d-frame blocks, %d per group, rungs %s',
-      track.name, info.source, info.blockObjects, info.blocksPerGroup, rungs.join(',') || 'none');
+    this.log.info('[FEC] stage on "%s" via source "%s": codec %d, %d-frame blocks, %d per group, rungs %s',
+      track.name, info.source, info.codec, info.blockObjects, info.blocksPerGroup, rungs.join(',') || 'none');
     for (const rung of rungs) {
       conn.subscribeTrack(nsBytes, this.enc.encode(rung), { filter: { type: 'NextGroupStart' } })
         .then((sub) => {
