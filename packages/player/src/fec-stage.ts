@@ -18,8 +18,18 @@
  * next group (key frame). The stage emits END_OF_GROUP after each group, because the LOC pipeline
  * otherwise waits out its gap timeout before every group.
  *
- * The Reed-Solomon arithmetic is injected (`FecConfig.decoder`): the fec-with-moq project's
- * `web/fec-decoder`, consumed from that repository, not copied here.
+ * The code is named in the catalog: `scheme` in the source track's packagingMetadata and `codec` in
+ * its `x-fec` (absent means 2). Codec 2 is the Cauchy Reed-Solomon code (`rs-cauchy-gf256`), codec 3
+ * the random linear code of RFC 8681 (`rlc-gf256`). Every symbol's first byte carries its codec id
+ * (the high bit marks the INDEXED form), which must be the catalog's: a symbol of another known codec
+ * is dropped and counted in `wrongCodec`, one whose codec id the decoder doesn't parse is an
+ * unparseable symbol (`decodeFailures`). Codec 3 is not MDS, so a block
+ * holding k symbols can fail to decode and decode once another symbol arrives; its recovery also
+ * throws on symbols of different lengths or k > 256, which counts as a failed decode.
+ *
+ * The arithmetic is injected (`FecConfig.decoder`): the fec-with-moq project's `web/fec-decoder`,
+ * consumed from that repository, not copied here. Codec 2 uses its `recoverSymbols`; any other codec
+ * its `coderFor(codec).recover`, and without one the player leaves FEC off.
  *
  * Group and object numbering: a MoQ group is a GOP of `blocksPerGroup` blocks; symbol j of the
  * group's q-th block is Object q * objectStride + j. Released frame i of block q is Object
@@ -29,16 +39,44 @@
 import type { MoqtObject, MoqtObjectData } from '@openmoq/transport';
 import { ObjectStatus, varint } from '@openmoq/transport';
 
+/** The Reed-Solomon codec id. */
+const CODEC_RS = 2;
+
+/** Each catalog scheme the stage decodes, with the wire codec id `x-fec.codec` must name. */
+const SCHEME_CODECS = new Map<string, number>([['rs-cauchy-gf256', CODEC_RS], ['rlc-gf256', 3]]);
+
+/** All k source symbols of a block from those received plus repair symbols by repair index. */
+export type FecRecover = (
+  k: number,
+  source: Map<number, Uint8Array>,
+  repair: Map<number, Uint8Array>,
+) => { ok: true; value: Uint8Array[] } | { ok: false; reason: string };
+
 /** The decoder interface the stage needs (web/fec-decoder's exports). */
 export interface FecDecoder {
-  parseRepairObject(p: Uint8Array): { sizes: number[]; index: number | null; symbol: Uint8Array };
+  parseRepairObject(p: Uint8Array): { codec: number; sizes: number[]; index: number | null; symbol: Uint8Array };
   layoutBlock(sizes: number[], symbolSize?: number): FecLayout;
   symbolsForObject(layout: FecLayout, i: number): number[];
+  /** Codec 2's recovery (Reed-Solomon). */
   recoverSymbols(
     k: number,
     source: Map<number, Uint8Array>,
     repair: Map<number, Uint8Array>,
-  ): { ok: true; value: Uint8Array[] } | { ok: false; reason: string };
+  ): ReturnType<FecRecover>;
+  /** The recovery of another codec; throws, or is absent, when the decoder has none. */
+  coderFor?(codec: number): { recover: FecRecover };
+}
+
+/** The recovery for `codec`: recoverSymbols for codec 2, otherwise coderFor's; null when there is none. */
+export function fecRecover(decoder: FecDecoder, codec: number): FecRecover | null {
+  if (codec === CODEC_RS) return decoder.recoverSymbols;
+  let coder: { recover: FecRecover } | undefined;
+  try {
+    coder = decoder.coderFor?.(codec);
+  } catch {
+    return null;
+  }
+  return coder?.recover ? (k, source, repair) => coder.recover(k, source, repair) : null;
 }
 
 export interface FecLayout {
@@ -63,6 +101,8 @@ export interface FecConfig {
 
 /** The parts of the catalog's `x-fec` the stage uses. */
 export interface FecInfo {
+  /** The wire codec id every symbol must carry. */
+  readonly codec: number;
   readonly symbolSize: number;
   readonly blockObjects: number;
   readonly blocksPerGroup: number;
@@ -77,6 +117,7 @@ export function parseFecInfo(raw: unknown): FecInfo | null {
   if (x['scheme'] !== 'rs-cauchy-gf256' || Number(x['codec'] ?? 2) !== 2) return null;
   const num = (v: unknown, d: number): number => (typeof v === 'number' && v > 0 ? v : d);
   return {
+    codec: CODEC_RS,
     symbolSize: num(x['symbolSize'], 1100),
     blockObjects: num(x['blockObjects'], 12),
     blocksPerGroup: Math.max(1, Math.floor(num(x['blocksPerGroup'], 1))),
@@ -102,7 +143,9 @@ export function parsePackagingMetadata(raw: unknown): Record<string, string> {
  * The FEC description of a plain LOC track `plainName` from the catalog's FEC tracks (the raw
  * track objects the parser left out): the `x-fec-source` track whose packagingMetadata names it
  * (`plainTrack=`), with its parameters, and the `x-fec-repair` tracks naming that source
- * (`source=`), in rung order. Null when there is none, or its scheme isn't this decoder's.
+ * (`source=`), in rung order. The packagingMetadata scheme names the code, and `x-fec.codec` must be
+ * that scheme's codec as a number (2 when absent or null; an `x-fec` that isn't an object counts as
+ * absent). Null when there is no such source, or its scheme and codec aren't a pair in SCHEME_CODECS.
  */
 export function fecInfoFromCatalog(
   plainName: string, tracks: Iterable<Readonly<Record<string, unknown>>>,
@@ -112,7 +155,10 @@ export function fecInfoFromCatalog(
     && parsePackagingMetadata(t['packagingMetadata'])['plainTrack'] === plainName);
   if (!src || typeof src['name'] !== 'string') return null;
   const m = parsePackagingMetadata(src['packagingMetadata']);
-  if (m['scheme'] !== 'rs-cauchy-gf256') return null;
+  const xfec = src['x-fec'];
+  const codec = (typeof xfec === 'object' && xfec !== null ? (xfec as Record<string, unknown>)['codec'] : undefined) ?? CODEC_RS;
+  const schemeCodec = m['scheme'] === undefined ? undefined : SCHEME_CODECS.get(m['scheme']);
+  if (schemeCodec === undefined || codec !== schemeCodec) return null;
   const num = (v: string | undefined, d: number): number => {
     const n = Number(v);
     return v !== undefined && Number.isFinite(n) && n > 0 ? n : d;
@@ -125,6 +171,7 @@ export function fecInfoFromCatalog(
     .map((r) => r.name);
   return {
     source: src['name'],
+    codec: schemeCodec,
     symbolSize: num(m['symbolSize'], 1100),
     blockObjects: num(m['blockObjects'], 12),
     blocksPerGroup: Math.max(1, Math.floor(num(m['blocksPerGroup'], 1))),
@@ -179,6 +226,8 @@ export interface FecStats {
   /** Every decode as [wall-clock start ms, duration ms] (first 10,000). */
   decodeLog: Array<[number, number]>;
   decodeFailures: string[];
+  /** Symbols, source or repair, dropped because their codec id, one the decoder parses, isn't the catalog's. */
+  wrongCodec: number;
 }
 
 const LOG_CAP = 10_000;
@@ -190,10 +239,13 @@ export class FecStage {
     blocksSkipped: 0, framesReleased: 0, framesDropped: 0, framesDroppedToKey: 0,
     sourceSymbols: 0, sourceLost: 0, repairSymbols: 0, repairBytes: {}, endOfGroups: 0,
     decodeCount: 0, decodeMsTotal: 0, decodeMsMax: 0, decodeLog: [], decodeFailures: [],
+    wrongCodec: 0,
   };
   readonly blockLog: FecBlockRecord[] = [];
 
   private readonly decoder: FecDecoder;
+  /** The recovery of a codec other than 2 (codec 2 calls decoder.recoverSymbols). */
+  private readonly recover: FecRecover | null;
   private readonly deadlineMs: number;
   private readonly deliver: (obj: MoqtObject) => void;
   private readonly now: () => number;
@@ -219,6 +271,8 @@ export class FecStage {
   }) {
     this.info = info;
     this.decoder = opts.decoder;
+    this.recover = info.codec === CODEC_RS ? null : fecRecover(opts.decoder, info.codec);
+    if (info.codec !== CODEC_RS && !this.recover) throw new RangeError(`FEC decoder has no recovery for codec ${info.codec}`);
     this.deliver = opts.deliver;
     this.deadlineMs = opts.deadlineMs ?? 600;
     this.now = opts.now ?? Date.now;
@@ -240,9 +294,10 @@ export class FecStage {
   /** A source-symbol Object of the FEC track. */
   pushSource(obj: MoqtObjectData): void {
     if (this._released || !obj.payload.byteLength) return;
-    this.template = obj;
     const parsed = this.parse(obj);
-    if (!parsed) return;
+    if (parsed === 'wrongCodec') return;
+    this.template = obj;
+    if (parsed === 'unparseable') return;
     const [id, j] = this.locate(obj);
     const block = this.blockFor(id, parsed.sizes);
     if (!block) return;
@@ -257,10 +312,11 @@ export class FecStage {
   /** A repair-symbol Object of rung `rung`. */
   pushRepair(rung: string, obj: MoqtObjectData): void {
     if (this._released || !obj.payload.byteLength) return;
+    const parsed = this.parse(obj);
+    if (parsed === 'wrongCodec') return;
     this.stats.repairSymbols++;
     this.stats.repairBytes[rung] = (this.stats.repairBytes[rung] ?? 0) + obj.payload.byteLength;
-    const parsed = this.parse(obj);
-    if (!parsed) return;
+    if (parsed === 'unparseable') return;
     const [id, j] = this.locate(obj);
     const block = this.blockFor(id, parsed.sizes);
     if (!block) return;
@@ -283,13 +339,20 @@ export class FecStage {
     }
   }
 
-  private parse(obj: MoqtObjectData): { sizes: number[]; index: number | null; symbol: Uint8Array } | null {
+  /** The symbol, or why it is dropped: a codec byte other than the catalog's, or a payload that doesn't parse. */
+  private parse(obj: MoqtObjectData): ReturnType<FecDecoder['parseRepairObject']> | 'wrongCodec' | 'unparseable' {
+    let parsed: ReturnType<FecDecoder['parseRepairObject']>;
     try {
-      return this.decoder.parseRepairObject(obj.payload);
+      parsed = this.decoder.parseRepairObject(obj.payload);
     } catch (err) {
       this.noteFailure(`unparseable symbol g${obj.groupId} o${obj.objectId}: ${String(err)}`);
-      return null;
+      return 'unparseable';
     }
+    if (parsed.codec !== this.info.codec) {
+      this.stats.wrongCodec++;
+      return 'wrongCodec';
+    }
+    return parsed;
   }
 
   private locate(obj: MoqtObjectData): [number, number] {
@@ -421,9 +484,11 @@ export class FecStage {
   private decode(block: Block): void {
     const startMs = this.now();
     const t0 = performance.now();
-    let result: ReturnType<FecDecoder['recoverSymbols']>;
+    let result: ReturnType<FecRecover>;
     try {
-      result = this.decoder.recoverSymbols(block.k, block.source, block.repair);
+      result = this.recover
+        ? this.recover(block.k, block.source, block.repair)
+        : this.decoder.recoverSymbols(block.k, block.source, block.repair);
     } catch (err) {
       result = { ok: false, reason: String(err) };
     }
