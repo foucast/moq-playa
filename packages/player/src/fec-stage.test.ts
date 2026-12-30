@@ -145,6 +145,39 @@ describe.skipIf(!HAVE)('FecStage (real publisher vectors)', () => {
     expect(stage.stats.decodeFailures).toHaveLength(0);
   });
 
+  it('tries a failed decode again only once another symbol arrives', () => {
+    let calls = 0;
+    const failingOnce: FecDecoder = { ...decoder, recoverSymbols: (k, source, repair) => (
+      ++calls === 1 ? { ok: false, reason: 'not determined' } : decoder.recoverSymbols(k, source, repair)) };
+    let t = 1_000;
+    const out: MoqtObject[] = [];
+    const stage = new FecStage(INFO, { decoder: failingOnce, deliver: (o) => out.push(o), now: () => t, tickMs: 0 });
+    const b = blocks[0]!;
+    push(stage, 0, 0, b, [0, 1, 2], [0, 1, 7]);
+    for (let n = 0; n < 5; n++) { t += 50; stage.tick(); }
+    expect(calls).toBe(1);
+    expect(stage.stats.decodeFailures).toEqual(['block 0: not determined']);
+    push(stage, 0, 0, b, [...Array(b.k).keys()], [8]);
+    expect(calls).toBe(2);
+    expect(stage.stats.blocksRecovered).toBe(1);
+    expect(data(out)).toHaveLength(12);
+  });
+
+  it('a recovery that throws is a failed decode', () => {
+    const throwing: FecDecoder = { ...decoder, recoverSymbols: () => { throw new RangeError('symbols must have equal length'); } };
+    let t = 1_000;
+    const out: MoqtObject[] = [];
+    const stage = new FecStage(INFO, { decoder: throwing, deliver: (o) => out.push(o), now: () => t, tickMs: 0 });
+    expect(() => push(stage, 0, 0, blocks[0]!, [0, 1, 2], [0, 1, 7])).not.toThrow();
+    expect(stage.stats.decodeFailures).toEqual(['block 0: RangeError: symbols must have equal length']);
+    push(stage, 0, 1, blocks[1]!);
+    t += 600;
+    stage.tick();
+    expect(stage.stats.blocksAbandoned).toBe(1);
+    expect(stage.blockLog[0]).toMatchObject({ id: 0, outcome: 'abandoned' });
+    expect(data(out).filter((f) => f.objectId < 12n)).toHaveLength(0);
+  });
+
   it('waits for the next group when it joins mid-group', () => {
     const { stage, out } = setup();
     push(stage, 3, 4, blocks[4]!);

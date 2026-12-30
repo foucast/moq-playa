@@ -12,7 +12,8 @@
  *
  * A frame is released to the normal LOC path as soon as its own symbols are all present and every
  * earlier frame of the block has been released. Once a block holds as many symbols as it has
- * source symbols, the rest are decoded. A block still incomplete at the deadline, with a later
+ * source symbols, the rest are decoded; a decode that fails, or throws, is tried again only once
+ * another of the block's symbols arrives. A block still incomplete at the deadline, with a later
  * block already arriving, is given up: its remaining frames are dropped and playback resumes at the
  * next group (key frame). The stage emits END_OF_GROUP after each group, because the LOC pipeline
  * otherwise waits out its gap timeout before every group.
@@ -141,6 +142,8 @@ interface Block {
   received: number;
   released: number;
   decoded: boolean;
+  /** Symbols held when the last decode failed: it is tried again only once there are more. */
+  failedAt: number;
   readonly firstMs: number;
 }
 
@@ -304,7 +307,7 @@ export class FecStage {
       const layout = this.decoder.layoutBlock(sizes, this.info.symbolSize);
       block = {
         id, layout, k: layout.k, source: new Map(), repair: new Map(),
-        received: 0, released: 0, decoded: false, firstMs: this.now(),
+        received: 0, released: 0, decoded: false, failedAt: 0, firstMs: this.now(),
       };
       this.blocks.set(id, block);
       this.stats.blocksSeen++;
@@ -342,8 +345,9 @@ export class FecStage {
         continue;
       }
       this.releaseReady(block);
+      const held = block.source.size + block.repair.size;
       if (block.released < block.layout.sizes.length && !block.decoded
-          && block.source.size + block.repair.size >= block.k && block.source.size < block.k) {
+          && held >= block.k && held > block.failedAt && block.source.size < block.k) {
         this.decode(block);
         this.releaseReady(block);
       }
@@ -417,9 +421,15 @@ export class FecStage {
   private decode(block: Block): void {
     const startMs = this.now();
     const t0 = performance.now();
-    const result = this.decoder.recoverSymbols(block.k, block.source, block.repair);
+    let result: ReturnType<FecDecoder['recoverSymbols']>;
+    try {
+      result = this.decoder.recoverSymbols(block.k, block.source, block.repair);
+    } catch (err) {
+      result = { ok: false, reason: String(err) };
+    }
     const ms = performance.now() - t0;
     if (!result.ok) {
+      block.failedAt = block.source.size + block.repair.size;
       this.noteFailure(`block ${block.id}: ${result.reason}`);
       return;
     }
